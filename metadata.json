@@ -1,0 +1,6 @@
+{
+  "name": "Zareba — Tigrigna TTS Layer for Claude",
+  "description": "A server-side Tigrigna text-to-speech middleware, Ge'ez phonetic inspector, and live Claude webhook bridge.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
