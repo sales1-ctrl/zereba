@@ -1,9 +1,10 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import {
   AudioWaveform,
   BookOpen,
   History,
   Menu,
+  RefreshCw,
   Webhook,
   X,
 } from "lucide-react";
@@ -59,6 +60,33 @@ function bridgeToClip(item: BridgeClipEvent): SynthesizedClip {
   };
 }
 
+type GeminiStatusKind =
+  | "checking"
+  | "ready"
+  | "unconfigured"
+  | "invalid"
+  | "rate_limited"
+  | "error";
+
+interface GeminiHealthState {
+  status: GeminiStatusKind;
+  code: string;
+  message: string;
+  hint: string;
+}
+
+const GEMINI_STATUS_DISPLAY: Record<
+  GeminiStatusKind,
+  { label: string; className: string }
+> = {
+  checking: { label: "Checking...", className: "text-slate-500" },
+  ready: { label: "Valid", className: "text-emerald-700" },
+  unconfigured: { label: "Not Set", className: "text-amber-700" },
+  invalid: { label: "Invalid Key", className: "text-red-700" },
+  rate_limited: { label: "Rate Limited", className: "text-amber-700" },
+  error: { label: "Unavailable", className: "text-red-700" },
+};
+
 export default function App() {
   const [activeTab, setActiveTab] = useState<WorkspaceTab>("studio");
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
@@ -73,6 +101,54 @@ export default function App() {
   const [activeClip, setActiveClip] = useState<SynthesizedClip | null>(null);
   const [autoPlayCounter, setAutoPlayCounter] = useState<number>(0);
   const [sseConnected, setSseConnected] = useState<boolean>(false);
+  const [geminiHealth, setGeminiHealth] = useState<GeminiHealthState>({
+    status: "checking",
+    code: "",
+    message: "Checking Gemini API key...",
+    hint: "",
+  });
+  const [isCheckingHealth, setIsCheckingHealth] = useState<boolean>(false);
+
+  const fetchGeminiHealth = useCallback(async (forceRefresh = false) => {
+    setIsCheckingHealth(true);
+    try {
+      const url = forceRefresh ? "/api/health?refresh=1" : "/api/health";
+      const res = await fetch(url);
+      if (!res.ok) {
+        throw new Error(`Health endpoint returned ${res.status}`);
+      }
+      const data = await res.json();
+      const g = data?.gemini;
+      if (g && typeof g.status === "string") {
+        setGeminiHealth({
+          status: g.status as GeminiStatusKind,
+          code: g.code || "",
+          message: g.message || "",
+          hint: g.hint || "",
+        });
+      } else {
+        setGeminiHealth({
+          status: "error",
+          code: "HEALTH_UNKNOWN",
+          message: "Health check returned no Gemini status.",
+          hint: "",
+        });
+      }
+    } catch {
+      setGeminiHealth({
+        status: "error",
+        code: "HEALTH_UNREACHABLE",
+        message: "Unable to reach /api/health.",
+        hint: "Ensure the backend server is running.",
+      });
+    } finally {
+      setIsCheckingHealth(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void fetchGeminiHealth(false);
+  }, [fetchGeminiHealth]);
 
   useEffect(() => {
     let active = true;
@@ -209,6 +285,35 @@ export default function App() {
               {sseConnected ? "Connected" : "Idle"}
             </span>
           </div>
+          <div className="flex items-center justify-between gap-2">
+            <span>Gemini Status</span>
+            <span className="inline-flex items-center gap-1.5">
+              <span
+                title={geminiHealth.hint || geminiHealth.message}
+                className={`font-medium ${GEMINI_STATUS_DISPLAY[geminiHealth.status].className}`}
+              >
+                {GEMINI_STATUS_DISPLAY[geminiHealth.status].label}
+              </span>
+              <button
+                type="button"
+                onClick={() => void fetchGeminiHealth(true)}
+                disabled={isCheckingHealth}
+                aria-label="Refresh Gemini API key status"
+                title="Recheck Gemini API key"
+                className="p-0.5 text-slate-400 hover:text-slate-700 disabled:opacity-50 transition-colors cursor-pointer"
+              >
+                <RefreshCw
+                  className={`w-3 h-3 ${isCheckingHealth ? "animate-spin" : ""}`}
+                />
+              </button>
+            </span>
+          </div>
+          {geminiHealth.status !== "ready" &&
+            geminiHealth.status !== "checking" && (
+              <p className="text-[11px] leading-snug text-slate-500 pt-1">
+                {geminiHealth.hint || geminiHealth.message}
+              </p>
+            )}
         </div>
       </aside>
 
@@ -257,6 +362,27 @@ export default function App() {
                 );
               })}
             </nav>
+            <div className="p-5 border-t border-slate-200 flex flex-col gap-2 text-xs text-slate-500">
+              <div className="flex items-center justify-between gap-2">
+                <span>Bridge Stream</span>
+                <span
+                  className={`font-medium ${
+                    sseConnected ? "text-emerald-700" : "text-slate-600"
+                  }`}
+                >
+                  {sseConnected ? "Connected" : "Idle"}
+                </span>
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <span>Gemini Status</span>
+                <span
+                  title={geminiHealth.hint || geminiHealth.message}
+                  className={`font-medium ${GEMINI_STATUS_DISPLAY[geminiHealth.status].className}`}
+                >
+                  {GEMINI_STATUS_DISPLAY[geminiHealth.status].label}
+                </span>
+              </div>
+            </div>
           </aside>
         </div>
       )}

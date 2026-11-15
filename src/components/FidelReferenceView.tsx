@@ -52,7 +52,10 @@ export function FidelReferenceView({
       });
       const data = await response.json();
       if (!response.ok) {
-        throw new Error(data.error || "Failed to speak symbol.");
+        const parts = [data.error || "Failed to speak symbol."];
+        if (data.hint) parts.push(data.hint);
+        if (data.code) parts.push(`[${data.code}]`);
+        throw new Error(parts.join(" "));
       }
 
       onSynthesized({

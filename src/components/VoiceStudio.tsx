@@ -67,7 +67,10 @@ export function VoiceStudio({
 
       const data = await response.json();
       if (!response.ok) {
-        throw new Error(data.error || "Synthesis request failed.");
+        const parts = [data.error || "Synthesis request failed."];
+        if (data.hint) parts.push(data.hint);
+        if (data.code) parts.push(`[${data.code}]`);
+        throw new Error(parts.join(" "));
       }
 
       const clip: SynthesizedClip = {

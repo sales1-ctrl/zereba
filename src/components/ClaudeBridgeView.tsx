@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Check, Copy, Loader2, Play, Send, Terminal } from "lucide-react";
+import { Check, Copy, Globe, Loader2, Play, Send, Terminal } from "lucide-react";
 import type {
   BridgeClipEvent,
   DialectKey,
@@ -17,7 +17,13 @@ interface ClaudeBridgeViewProps {
   onPlayClip: (clip: SynthesizedClip) => void;
 }
 
-type IntegrationTab = "hook" | "mcp" | "sdk" | "curl";
+type IntegrationTab = "hook" | "mcp" | "sdk" | "curl" | "deploy";
+
+interface RemoteHealthResult {
+  ok: boolean;
+  message: string;
+  tone: "ready" | "warning" | "error";
+}
 
 function bridgeEventToClip(item: BridgeClipEvent): SynthesizedClip {
   return {
@@ -39,6 +45,13 @@ function bridgeEventToClip(item: BridgeClipEvent): SynthesizedClip {
   };
 }
 
+function normalizeBaseUrl(raw: string, fallback: string): string {
+  const trimmed = raw.trim().replace(/\/+$/, "");
+  if (!trimmed) return fallback;
+  if (/^https?:\/\//i.test(trimmed)) return trimmed;
+  return `https://${trimmed}`;
+}
+
 export function ClaudeBridgeView({
   bridgeClips,
   sseConnected,
@@ -47,7 +60,15 @@ export function ClaudeBridgeView({
   modelTier,
   onPlayClip,
 }: ClaudeBridgeViewProps) {
+  const defaultOrigin =
+    typeof window !== "undefined" ? window.location.origin : "http://localhost:3000";
+
   const [activeTab, setActiveTab] = useState<IntegrationTab>("hook");
+  const [targetUrlInput, setTargetUrlInput] = useState<string>("");
+  const [useBridgeTokenHeader, setUseBridgeTokenHeader] = useState<boolean>(false);
+  const [isVerifyingRemote, setIsVerifyingRemote] = useState<boolean>(false);
+  const [remoteHealth, setRemoteHealth] = useState<RemoteHealthResult | null>(null);
+
   const [copiedCode, setCopiedCode] = useState(false);
   const [testPayload, setTestPayload] = useState(
     "I've refactored the authentication handler, verified the session cookies, and confirmed all endpoints return 200 OK."
@@ -55,10 +76,28 @@ export function ClaudeBridgeView({
   const [isSendingTest, setIsSendingTest] = useState(false);
   const [testError, setTestError] = useState<string | null>(null);
 
-  const origin =
-    typeof window !== "undefined" ? window.location.origin : "http://localhost:3000";
+  const origin = normalizeBaseUrl(targetUrlInput, defaultOrigin);
+  const isCustomTarget = targetUrlInput.trim().length > 0;
 
-  const snippets: Record<IntegrationTab, { title: string; subtitle: string; code: string }> = {
+  const jsHeaders = useBridgeTokenHeader
+    ? `{"Content-Type":"application/json","x-bridge-token":process.env.ZAREBA_BRIDGE_TOKEN||""}`
+    : `{"Content-Type":"application/json"}`;
+
+  const jsPrettyHeaders = useBridgeTokenHeader
+    ? `{
+        "Content-Type": "application/json",
+        "x-bridge-token": process.env.ZAREBA_BRIDGE_TOKEN ?? "",
+      }`
+    : `{ "Content-Type": "application/json" }`;
+
+  const curlAuthLine = useBridgeTokenHeader
+    ? ` \\\n  -H "x-bridge-token: $ZAREBA_BRIDGE_TOKEN"`
+    : "";
+
+  const snippets: Record<
+    IntegrationTab,
+    { title: string; subtitle: string; code: string }
+  > = {
     hook: {
       title: "Claude Code Stop Hook (~/.claude/settings.json)",
       subtitle:
@@ -70,7 +109,7 @@ export function ClaudeBridgeView({
         "hooks": [
           {
             "type": "command",
-            "command": "node -e 'let d=\"\";process.stdin.on(\"data\",c=>d+=c);process.stdin.on(\"end\",async()=>{const j=JSON.parse(d||\"{}\");await fetch(\"${origin}/api/claude/bridge\",{method:\"POST\",headers:{\"Content-Type\":\"application/json\"},body:JSON.stringify({last_assistant_message:j.last_assistant_message||j.transcript_summary,source:\"Claude Code Hook\",voice:\"${voice}\",dialect:\"${dialect}\"})});});'"
+            "command": "node -e 'let d=\"\";process.stdin.on(\"data\",c=>d+=c);process.stdin.on(\"end\",async()=>{const j=JSON.parse(d||\"{}\");await fetch(\"${origin}/api/claude/bridge\",{method:\"POST\",headers:${jsHeaders},body:JSON.stringify({last_assistant_message:j.last_assistant_message||j.transcript_summary,source:\"Claude Code Hook\",voice:\"${voice}\",dialect:\"${dialect}\"})});});'"
           }
         ]
       }
@@ -95,7 +134,7 @@ server.tool(
   async ({ text, sourceMode }) => {
     const res = await fetch("${origin}/api/claude/bridge", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: ${jsPrettyHeaders},
       body: JSON.stringify({ text, sourceMode, voice: "${voice}", dialect: "${dialect}", source: "Claude MCP" })
     });
     const data = await res.json();
@@ -124,7 +163,7 @@ export async function askClaudeInTigrigna(prompt: string) {
 
   const ttsRes = await fetch("${origin}/api/claude/bridge", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: ${jsPrettyHeaders},
     body: JSON.stringify({
       content: message.content,
       source: "Anthropic SDK",
@@ -142,7 +181,7 @@ export async function askClaudeInTigrigna(prompt: string) {
       subtitle:
         "Send any Anthropic Messages JSON or plain text payload and stream the synthesized WAV.",
       code: `curl -X POST "${origin}/api/claude/bridge" \\
-  -H "Content-Type: application/json" \\
+  -H "Content-Type: application/json"${curlAuthLine} \\
   -d '{
     "source": "Claude CLI",
     "voice": "${voice}",
@@ -155,6 +194,30 @@ export async function askClaudeInTigrigna(prompt: string) {
     ]
   }'`,
     },
+    deploy: {
+      title: "Deploy via GitHub & Render (Public Claude Endpoint)",
+      subtitle:
+        "Push to GitHub and deploy with the included render.yaml Blueprint so Claude Desktop, Claude Code, or webhooks can connect from anywhere.",
+      code: `# 1. Push this repository to GitHub
+git init
+git add .
+git commit -m "Deploy Zareba Tigrigna TTS"
+git branch -M main
+git remote add origin https://github.com/<your-username>/<your-repo>.git
+git push -u origin main
+
+# 2. On Render Dashboard -> New + -> Blueprint -> Select your GitHub repo
+#    Render reads render.yaml automatically:
+#    - Runtime:        Node 22 (.node-version)
+#    - Build Command:  npm install --include=dev && npm run build
+#    - Start Command:  npm start
+#    - Health Check:   /api/health
+#    - Env Vars:       GEMINI_API_KEY (your AIza... key)
+#                      BRIDGE_TOKEN   (auto-generated by Render)
+
+# 3. Paste your live Render URL (e.g. https://zareba-tigrigna-tts.onrender.com)
+#    into "Target Bridge URL" above to generate ready-to-paste Claude configs.`,
+    },
   };
 
   const handleCopySnippet = async () => {
@@ -164,6 +227,49 @@ export async function askClaudeInTigrigna(prompt: string) {
       setTimeout(() => setCopiedCode(false), 1500);
     } catch {
       // Clipboard blocked
+    }
+  };
+
+  const handleVerifyRemoteEndpoint = async () => {
+    setIsVerifyingRemote(true);
+    setRemoteHealth(null);
+    try {
+      const response = await fetch(`${origin}/api/health?refresh=1`);
+      const data = await response.json();
+      if (!response.ok || !data?.ok) {
+        throw new Error(`Endpoint returned HTTP ${response.status}`);
+      }
+      const authNote = data.bridgeAuthRequired
+        ? "Bridge token required (enable header below)."
+        : "Open bridge (no BRIDGE_TOKEN set).";
+      const geminiReady = data.gemini?.status === "ready";
+      if (geminiReady) {
+        setRemoteHealth({
+          ok: true,
+          tone: "ready",
+          message: `Reachable · Gemini Valid · ${authNote}`,
+        });
+      } else {
+        setRemoteHealth({
+          ok: true,
+          tone: "warning",
+          message: `Reachable · Gemini ${data.gemini?.status || "error"} (${data.gemini?.code || "CHECK"}) · ${authNote}`,
+        });
+      }
+      if (data.bridgeAuthRequired && !useBridgeTokenHeader) {
+        setUseBridgeTokenHeader(true);
+      }
+    } catch (err) {
+      setRemoteHealth({
+        ok: false,
+        tone: "error",
+        message:
+          err instanceof Error
+            ? `Cannot reach ${origin}/api/health (${err.message}).`
+            : `Cannot reach ${origin}/api/health.`,
+      });
+    } finally {
+      setIsVerifyingRemote(false);
     }
   };
 
@@ -187,7 +293,10 @@ export async function askClaudeInTigrigna(prompt: string) {
       });
       const data = await response.json();
       if (!response.ok) {
-        throw new Error(data.error || "Webhook test failed.");
+        const parts = [data.error || "Webhook test failed."];
+        if (data.hint) parts.push(data.hint);
+        if (data.code) parts.push(`[${data.code}]`);
+        throw new Error(parts.join(" "));
       }
     } catch (err) {
       setTestError(
@@ -209,8 +318,8 @@ export async function askClaudeInTigrigna(prompt: string) {
                 Connect Claude to Tigrigna Speech
               </h2>
               <p className="text-sm text-slate-500 mt-0.5">
-                Route Anthropic Messages API payloads, Claude Code hooks, or MCP
-                tool calls to this server.
+                Deploy on Render from GitHub or point Claude Code hooks, MCP, or
+                SDK calls at your live URL.
               </p>
             </div>
             <div className="text-xs font-medium text-slate-600">
@@ -222,6 +331,95 @@ export async function askClaudeInTigrigna(prompt: string) {
               >
                 {sseConnected ? "SSE Connected" : "Reconnecting"}
               </span>
+            </div>
+          </div>
+
+          {/* Target Bridge URL (Render / GitHub / Local) */}
+          <div className="py-4 border-b border-slate-100">
+            <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+              <label
+                htmlFor="bridge-target-url"
+                className="text-xs font-medium text-slate-700 flex items-center gap-1.5"
+              >
+                <Globe className="w-3.5 h-3.5 text-slate-500" />
+                <span>Target Bridge URL (Render or public HTTPS host)</span>
+              </label>
+              <span className="text-xs text-slate-500 font-mono truncate max-w-xs">
+                {isCustomTarget ? origin : `Current host (${defaultOrigin})`}
+              </span>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <input
+                id="bridge-target-url"
+                type="url"
+                value={targetUrlInput}
+                onChange={(e) => {
+                  setTargetUrlInput(e.target.value);
+                  setRemoteHealth(null);
+                }}
+                placeholder="https://zareba-tigrigna-tts.onrender.com"
+                className="flex-1 min-w-56 rounded-lg border border-slate-200 bg-slate-50/50 px-3 py-2 text-xs font-mono text-slate-900 focus:bg-white focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/15"
+              />
+              <button
+                type="button"
+                onClick={() => void handleVerifyRemoteEndpoint()}
+                disabled={isVerifyingRemote}
+                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-slate-100 rounded-lg hover:bg-slate-200 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                {isVerifyingRemote ? (
+                  <>
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    <span>Checking...</span>
+                  </>
+                ) : (
+                  <span>Verify Health</span>
+                )}
+              </button>
+              {isCustomTarget && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setTargetUrlInput("");
+                    setRemoteHealth(null);
+                  }}
+                  className="px-3 py-2 text-xs font-medium text-slate-600 hover:text-slate-900 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  Use Current
+                </button>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-3 mt-2.5">
+              <label className="inline-flex items-center gap-2 text-xs text-slate-600 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={useBridgeTokenHeader}
+                  onChange={(e) => setUseBridgeTokenHeader(e.target.checked)}
+                  className="rounded border-slate-300 text-blue-700 focus:ring-blue-600"
+                />
+                <span>
+                  Include{" "}
+                  <code className="font-mono text-slate-800">
+                    x-bridge-token
+                  </code>{" "}
+                  header (recommended for Render)
+                </span>
+              </label>
+
+              {remoteHealth && (
+                <span
+                  className={`text-xs font-medium ${
+                    remoteHealth.tone === "ready"
+                      ? "text-emerald-700"
+                      : remoteHealth.tone === "warning"
+                        ? "text-amber-700"
+                        : "text-red-700"
+                  }`}
+                >
+                  {remoteHealth.message}
+                </span>
+              )}
             </div>
           </div>
 
@@ -237,6 +435,7 @@ export async function askClaudeInTigrigna(prompt: string) {
                 { id: "mcp", label: "MCP Server" },
                 { id: "sdk", label: "Anthropic SDK" },
                 { id: "curl", label: "cURL Webhook" },
+                { id: "deploy", label: "Render & GitHub" },
               ] as const
             ).map((tab) => (
               <button
