@@ -11,6 +11,12 @@ const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT || 3000);
 
+// Bridge security and chunking settings
+const BRIDGE_TOKEN = process.env.BRIDGE_TOKEN;
+const CHUNK_LIMIT = 3500; // max characters per synthesis call
+const MAX_TOTAL_CHARS = 20000; // hard ceiling per request (about 6 chunks)
+const SENTENCE_RE = /[^.!?።፧\u1362\u1363]+[.!?።፧\u1362\u1363]*\s*/g;
+
 type VoiceName = "Kore" | "Puck" | "Charon" | "Fenrir" | "Zephyr";
 type DialectKey = "asmara" | "tigray" | "broadcast" | "tutor";
 type SourceMode = "auto" | "tigrigna" | "translate";
@@ -135,6 +141,74 @@ function stripMarkdownNoise(raw: string): string {
 function countEthiopicChars(text: string): number {
   const matches = text.match(/[\u1200-\u137F]/g);
   return matches ? matches.length : 0;
+}
+
+// Split text at sentence ends so no clip stops mid-sentence.
+// A sentence longer than the limit is cut at the last space before the limit.
+export function chunkText(text: string, limit = CHUNK_LIMIT): string[] {
+  const sentences = text.match(SENTENCE_RE) ?? [text];
+  const chunks: string[] = [];
+  let current = "";
+
+  for (let sentence of sentences) {
+    while (sentence.length > limit) {
+      const cut = sentence.lastIndexOf(" ", limit);
+      const at = cut > 0 ? cut : limit;
+      if (current.trim()) chunks.push(current.trim());
+      current = "";
+      chunks.push(sentence.slice(0, at).trim());
+      sentence = sentence.slice(at).trim();
+    }
+    if ((current + sentence).length > limit) {
+      if (current.trim()) chunks.push(current.trim());
+      current = sentence;
+    } else {
+      current += sentence;
+    }
+  }
+  if (current.trim()) chunks.push(current.trim());
+  return chunks.filter(Boolean);
+}
+
+function concatWavBuffers(buffers: Buffer[]): Buffer {
+  if (buffers.length === 0) return Buffer.alloc(0);
+  if (buffers.length === 1) return buffers[0];
+
+  const first = buffers[0];
+  const headerLen = first.length >= 44 ? 44 : 0;
+  if (
+    headerLen === 0 ||
+    first.toString("ascii", 0, 4) !== "RIFF" ||
+    first.toString("ascii", 8, 12) !== "WAVE"
+  ) {
+    return Buffer.concat(buffers);
+  }
+
+  const header = Buffer.from(first.subarray(0, 44));
+  const pcmSlices = buffers.map((buf) =>
+    buf.length > 44 && buf.toString("ascii", 0, 4) === "RIFF"
+      ? buf.subarray(44)
+      : buf
+  );
+  const totalPcmBytes = pcmSlices.reduce((sum, slice) => sum + slice.length, 0);
+
+  header.writeUInt32LE(36 + totalPcmBytes, 4);
+  header.writeUInt32LE(totalPcmBytes, 40);
+
+  return Buffer.concat([header, ...pcmSlices]);
+}
+
+function isAuthorizedBridgeRequest(req: Request): boolean {
+  if (!BRIDGE_TOKEN) return true;
+  const authHeader = req.header("authorization") || "";
+  const bearerMatch = authHeader.match(/^Bearer\s+(.+)$/i);
+  const providedToken =
+    req.header("x-bridge-token") || (bearerMatch ? bearerMatch[1] : "");
+  if (!providedToken) return false;
+  const expected = Buffer.from(BRIDGE_TOKEN, "utf8");
+  const provided = Buffer.from(providedToken.trim(), "utf8");
+  if (expected.length !== provided.length) return false;
+  return crypto.timingSafeEqual(expected, provided);
 }
 
 async function prepareTigrignaText(
@@ -381,14 +455,20 @@ async function runPipeline(params: {
     );
   }
 
-  const wavBuffer = await synthesizeTigrignaWav(
-    ai,
-    linguistic.tigrignaScript,
-    params.voice,
-    params.dialect,
-    params.modelTier,
-    params.customStyle
-  );
+  const ttsChunks = chunkText(linguistic.tigrignaScript, CHUNK_LIMIT);
+  const chunkBuffers: Buffer[] = [];
+  for (const chunk of ttsChunks) {
+    const buf = await synthesizeTigrignaWav(
+      ai,
+      chunk,
+      params.voice,
+      params.dialect,
+      params.modelTier,
+      params.customStyle
+    );
+    chunkBuffers.push(buf);
+  }
+  const wavBuffer = concatWavBuffers(chunkBuffers);
 
   const id = crypto.randomUUID();
   const durationSeconds = estimateWavDurationSeconds(wavBuffer);
@@ -465,9 +545,9 @@ async function startServer() {
         res.status(400).json({ error: "Please provide text to synthesize." });
         return;
       }
-      if (rawText.length > 4000) {
+      if (rawText.length > MAX_TOTAL_CHARS) {
         res.status(400).json({
-          error: "Input exceeds 4,000 characters. Split longer Claude responses into sections.",
+          error: `Input exceeds ${MAX_TOTAL_CHARS.toLocaleString()} characters. Split longer Claude responses into sections.`,
         });
         return;
       }
@@ -532,6 +612,11 @@ async function startServer() {
 
   app.post("/api/claude/bridge", async (req: Request, res: Response) => {
     try {
+      if (!isAuthorizedBridgeRequest(req)) {
+        res.status(401).json({ error: "Unauthorized bridge token." });
+        return;
+      }
+
       const body = (req.body ?? {}) as Record<string, unknown>;
       const extractedText = extractClaudeText(body);
 
@@ -543,7 +628,14 @@ async function startServer() {
         return;
       }
 
-      const clippedText = extractedText.slice(0, 3500);
+      if (extractedText.length > MAX_TOTAL_CHARS) {
+        res.status(400).json({
+          error: `Payload exceeds ${MAX_TOTAL_CHARS.toLocaleString()} character ceiling.`,
+        });
+        return;
+      }
+
+      const clippedText = extractedText;
       const voice: VoiceName =
         typeof body.voice === "string" && VALID_VOICES.has(body.voice)
           ? (body.voice as VoiceName)

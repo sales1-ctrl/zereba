@@ -184,7 +184,7 @@ export function VoiceStudio({
               value={inputText}
               onChange={(e) => setInputText(e.target.value)}
               rows={6}
-              maxLength={4000}
+              maxLength={20000}
               placeholder="Paste Claude's Markdown reply or write Tigrigna (e.g., ሰላም ከመይ ኣለኻ)..."
               aria-label="Tigrigna or Claude text input"
               className="w-full rounded-lg border border-slate-200 bg-slate-50/50 px-4 py-3 text-sm text-slate-900 font-ethiopic placeholder:text-slate-400 focus:bg-white focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/15 resize-y"
@@ -194,7 +194,7 @@ export function VoiceStudio({
           <div className="flex flex-wrap items-center justify-between gap-4 pt-4">
             <div className="flex items-center gap-3 text-xs text-slate-500">
               <span className="font-mono tabular-nums">
-                {inputText.length} / 4000 chars
+                {inputText.length} / 20000 chars
               </span>
               <span aria-hidden="true">·</span>
               <span>Markdown & code blocks cleaned automatically</span>
